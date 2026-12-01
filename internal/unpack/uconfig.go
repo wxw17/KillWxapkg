@@ -1,8 +1,6 @@
 package unpack
 
 import (
-	"bytes"
-	"crypto/md5"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -11,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Ackites/KillWxapkg/internal/compat"
 	"github.com/Ackites/KillWxapkg/internal/enum"
 
 	"github.com/Ackites/KillWxapkg/internal/config"
@@ -30,6 +29,10 @@ type PageConfig struct {
 
 // AppConfig 存储应用配置
 type AppConfig struct {
+	Renderer                       string                 `json:"renderer,omitempty"`
+	ComponentFramework             string                 `json:"componentFramework,omitempty"`
+	Style                          string                 `json:"style,omitempty"`
+	RequiredBackgroundModes        []string               `json:"requiredBackgroundModes,omitempty"`
 	Pages                          []string               `json:"pages"`
 	Window                         map[string]interface{} `json:"window,omitempty"`
 	TabBar                         map[string]interface{} `json:"tabBar,omitempty"`
@@ -38,6 +41,8 @@ type AppConfig struct {
 	NavigateToMiniProgramAppIdList []string               `json:"navigateToMiniProgramAppIdList,omitempty"`
 	Workers                        string                 `json:"workers,omitempty"`
 	Debug                          bool                   `json:"debug,omitempty"`
+	LazyCodeLoading                string                 `json:"lazyCodeLoading,omitempty"`
+	Plugins                        map[string]interface{} `json:"plugins,omitempty"`
 }
 
 // SubPackage 存储子包配置
@@ -85,6 +90,10 @@ func (p *ConfigParser) Parse(option config.WxapkgInfo) error {
 
 	// 定义结构体以解析 JSON 内容
 	var e struct {
+		Renderer                       interface{}            `json:"renderer"`
+		ComponentFramework             interface{}            `json:"componentFramework"`
+		Style                          string                 `json:"style"`
+		RequiredBackgroundModes        []string               `json:"requiredBackgroundModes"`
 		Pages                          []string               `json:"pages"`
 		EntryPagePath                  string                 `json:"entryPagePath"`
 		Global                         map[string]interface{} `json:"global"`
@@ -96,6 +105,8 @@ func (p *ConfigParser) Parse(option config.WxapkgInfo) error {
 		Ext                            map[string]interface{} `json:"ext"`
 		Debug                          bool                   `json:"debug"`
 		Page                           map[string]PageConfig  `json:"page"`
+		LazyCodeLoading                string                 `json:"lazyCodeLoading"`
+		Plugins                        map[string]interface{} `json:"plugins"`
 	}
 
 	err = json.Unmarshal(content, &e)
@@ -105,17 +116,34 @@ func (p *ConfigParser) Parse(option config.WxapkgInfo) error {
 
 	// 处理页面路径，将 entryPagePath 放在首位
 	k := e.Pages
-	entryIndex := indexOf(k, changeExt(e.EntryPagePath, ""))
-	k = append(k[:entryIndex], k[entryIndex+1:]...)
-	k = append([]string{changeExt(e.EntryPagePath, "")}, k...)
+	entry := changeExt(e.EntryPagePath, "")
+	if entry != "" {
+		if entryIndex := indexOf(k, entry); entryIndex >= 0 {
+			k = append(k[:entryIndex], k[entryIndex+1:]...)
+		}
+		k = append([]string{entry}, k...)
+	}
+	if e.Page == nil {
+		e.Page = make(map[string]PageConfig)
+	}
 
 	// 构建应用配置
 	app := AppConfig{
-		Pages:          k,
-		Window:         e.Global["window"].(map[string]interface{}),
-		TabBar:         e.TabBar,
-		NetworkTimeout: e.NetworkTimeout,
+		Pages:           k,
+		Window:          nil,
+		TabBar:          e.TabBar,
+		NetworkTimeout:  e.NetworkTimeout,
+		Plugins:         e.Plugins,
+		LazyCodeLoading: e.LazyCodeLoading,
 	}
+
+	app.Window, _ = e.Global["window"].(map[string]interface{})
+	app.Renderer = compiledDefault(e.Renderer)
+	if framework := compiledDefault(e.ComponentFramework); framework == "glass-easel" {
+		app.ComponentFramework = framework
+	}
+	app.Style = e.Style
+	app.RequiredBackgroundModes = e.RequiredBackgroundModes
 
 	// 处理子包
 	if len(e.SubPackages) > 0 {
@@ -259,7 +287,13 @@ func (p *ConfigParser) Parse(option config.WxapkgInfo) error {
 		aFile := changeExt(a, ".json")
 		fileName := filepath.Join(dir, aFile)
 		if aFile != "app.json" {
-			windowContent, _ := json.MarshalIndent(e.Page[a].Window, "", "    ")
+			pageWindow := e.Page[a].Window
+			if pageWindow != nil {
+				pageWindow = cloneMap(pageWindow)
+				delete(pageWindow, "__warning__")
+				delete(pageWindow, "lazyCodeLoading")
+			}
+			windowContent, _ := json.MarshalIndent(pageWindow, "", "    ")
 			err = save(fileName, windowContent)
 			if err != nil {
 				log.Printf("Error saving file %s: %v\n", fileName, err)
@@ -267,60 +301,27 @@ func (p *ConfigParser) Parse(option config.WxapkgInfo) error {
 		}
 	}
 
-	// 处理子包中的文件
-	if len(app.SubPackages) > 0 {
-		for _, subPackage := range app.SubPackages {
-			for _, item := range subPackage.Pages {
-				a := subPackage.Root + item + ".xx"
-				err := save(filepath.Join(dir, changeExt(a, ".js")), []byte("// "+changeExt(a, ".js")+"\nPage({data: {}})"))
-				if err != nil {
-					return err
-				}
-				err = save(filepath.Join(dir, changeExt(a, ".wxml")), []byte("<!--"+changeExt(a, ".wxml")+"--><text>"+changeExt(a, ".wxml")+"</text>"))
-				if err != nil {
-					return err
-				}
-				err = save(filepath.Join(dir, changeExt(a, ".wxss")), []byte("/* "+changeExt(a, ".wxss")+" */"))
-				if err != nil {
-					return err
-				}
-			}
+	// Missing subpackage pages require the actual package files. Empty Page()/WXML
+	// stubs would silently hide missing downloads and race the real JS/XML parsers.
+
+	// Recover native tab icons from actual base64 image bytes, not the encoded text.
+	if app.TabBar != nil {
+		if _, err := compat.RestoreTabIcons(dir, app.TabBar); err != nil {
+			log.Printf("TabBar 图标部分恢复失败: %v", err)
 		}
 	}
 
-	// 处理 TabBar 图标路径
-	if app.TabBar != nil && app.TabBar["list"] != nil {
-		var digests [][2]interface{}
-		for _, file := range scanDirByExt(dir, "") {
-			data, _ := os.ReadFile(file)
-			digests = append(digests, [2]interface{}{md5.Sum(data), file})
+	// Skyline 页面要求在根 app.json 中声明 lazyCodeLoading。
+	for _, page := range e.Page {
+		if page.Window == nil {
+			continue
 		}
-
-		for _, e := range app.TabBar["list"].([]interface{}) {
-			pagePath := e.(map[string]interface{})["pagePath"].(string)
-			e.(map[string]interface{})["pagePath"] = changeExt(pagePath, "")
-			if iconData, ok := e.(map[string]interface{})["iconData"].(string); ok {
-				hash := md5.Sum([]byte(iconData))
-				for _, digest := range digests {
-					digestByte, _ := digest[0].([16]byte)
-					if bytes.Equal(hash[:], digestByte[:]) {
-						delete(e.(map[string]interface{}), "iconData")
-						e.(map[string]interface{})["iconPath"] = fixDir(digest[1].(string), dir)
-						break
-					}
-				}
-			}
-			if selectedIconData, ok := e.(map[string]interface{})["selectedIconData"].(string); ok {
-				hash := md5.Sum([]byte(selectedIconData))
-				for _, digest := range digests {
-					digestByte, _ := digest[0].([16]byte)
-					if bytes.Equal(hash[:], digestByte[:]) {
-						delete(e.(map[string]interface{}), "selectedIconData")
-						e.(map[string]interface{})["selectedIconPath"] = fixDir(digest[1].(string), dir)
-						break
-					}
-				}
-			}
+		if page.Window["renderer"] == "skyline" && app.LazyCodeLoading == "" {
+			app.LazyCodeLoading = "requiredComponents"
+		}
+		if lazyCodeLoading, ok := page.Window["lazyCodeLoading"].(string); ok && lazyCodeLoading != "" && app.LazyCodeLoading == "" {
+			app.LazyCodeLoading = lazyCodeLoading
+			break
 		}
 	}
 
@@ -332,6 +333,14 @@ func (p *ConfigParser) Parse(option config.WxapkgInfo) error {
 	}
 	log.Printf("Config file processed: %s\n", option.Option.AppConfigSource)
 	return nil
+}
+
+func cloneMap(source map[string]interface{}) map[string]interface{} {
+	cloned := make(map[string]interface{}, len(source))
+	for key, value := range source {
+		cloned[key] = value
+	}
+	return cloned
 }
 
 // indexOf 返回字符串切片中项的索引
@@ -390,4 +399,15 @@ func fixDir(file, base string) string {
 		return file
 	}
 	return filepath.ToSlash(rel)
+}
+
+func compiledDefault(value interface{}) string {
+	if text, ok := value.(string); ok {
+		return text
+	}
+	if obj, ok := value.(map[string]interface{}); ok {
+		text, _ := obj["default"].(string)
+		return text
+	}
+	return ""
 }

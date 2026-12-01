@@ -2,10 +2,12 @@ package restore
 
 import (
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/Ackites/KillWxapkg/internal/compat"
 	"github.com/Ackites/KillWxapkg/internal/enum"
 
 	"github.com/Ackites/KillWxapkg/internal/config"
@@ -71,4 +73,16 @@ func ProjectStructure(outputDir string, restoreDir bool) {
 	// 创建命令执行器, 执行解析器
 	executor := NewCommandExecutor(wxakpgManager)
 	executor.ExecuteAll()
+
+	// Normal restoration includes compatibility repairs; no separate CLI mode.
+	appID, _ := configManager.Get("appID")
+	id, _ := appID.(string)
+	if result, err := compat.Prepare(outputDir, id); err != nil {
+		log.Printf("兼容处理失败: %v", err)
+	} else {
+		log.Printf("兼容处理完成: %d 个配置变更，%d 项提示", len(result.Changes), len(result.Warnings))
+		for _, warning := range result.Warnings {
+			log.Printf("兼容提示: %s", warning)
+		}
+	}
 }

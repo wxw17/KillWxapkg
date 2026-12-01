@@ -114,11 +114,11 @@
 
 ## 安装
 
-- 下载最新版本的[release](https://github.com/Ackites/KillWxapkg/releases)包
+- 下载最新版本的[release](https://github.com/wxw17/KillWxapkg/releases)包
 - 自行编译
   ```shell
   # 克隆项目
-  git clone https://github.com/Ackites/KillWxapkg.git
+  git clone https://github.com/wxw17/KillWxapkg.git
   
   # 进入项目目录
   cd ./KillWxapkg
@@ -129,6 +129,14 @@
   # 编译
   go build
   ```
+
+## 运行示例
+
+执行反编译命令，只需替换原 AppID、输入目录、输出目录。
+```sh
+# 反编译并还原工程目录结构
+./KillWxapkg -id wx0123456789abcdef -in /absolute-path/input -out /absolute-path/output -restore -pretty -noClean
+```
 
 ## 用法
 
@@ -183,7 +191,5 @@
 
 进入文件夹下，即可找到.wxapkg文件
 
-
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=Ackites/KillWxapkg&type=Date)](https://star-history.com/#Ackites/KillWxapkg&Date)
+## 说明文档
+详见 [恢复修复与限制](docs/COMPATIBILITY.md)，维护约定见 [AGENTS.md](AGENTS.md)。

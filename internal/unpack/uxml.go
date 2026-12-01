@@ -48,18 +48,24 @@ func extractFuncNameAndArgs(gencode string) (string, []interface{}) {
 }
 
 // 递归调用函数直到获得非函数结果
-func getFinalResult(vm *goja.Runtime, value goja.Value) (goja.Value, error) {
-	for value.ExportType().Kind() == reflect.Func {
+func getFinalResult(vm *goja.Runtime, value goja.Value, firstArgs ...goja.Value) (goja.Value, error) {
+	firstCall := true
+	for value != nil && value.ExportType() != nil && value.ExportType().Kind() == reflect.Func {
 		fn, ok := goja.AssertFunction(value)
 		if !ok {
 			return nil, fmt.Errorf("expected function, got %T", value.Export())
 		}
 
+		args := []goja.Value(nil)
+		if firstCall && len(firstArgs) > 0 {
+			args = firstArgs
+		}
 		var err error
-		value, err = fn(goja.Undefined())
+		value, err = fn(goja.Undefined(), args...)
 		if err != nil {
 			return nil, err
 		}
+		firstCall = false
 	}
 	return value, nil
 }
@@ -148,6 +154,47 @@ func getDomTree(node interface{}) string {
 	return processNodes(rootNode, 0, true)
 }
 
+func newXmlRuntime(scriptCode string) (*goja.Runtime, error) {
+	vm := goja.New()
+
+	console := vm.NewObject()
+	_ = console.Set("log", func(call goja.FunctionCall) goja.Value {
+		for _, arg := range call.Arguments {
+			fmt.Println(arg.String())
+		}
+		return goja.Undefined()
+	})
+	_ = console.Set("error", func(call goja.FunctionCall) goja.Value {
+		for _, arg := range call.Arguments {
+			fmt.Println("ERROR:", arg.String())
+		}
+		return goja.Undefined()
+	})
+	_ = console.Set("warn", func(call goja.FunctionCall) goja.Value {
+		for _, arg := range call.Arguments {
+			fmt.Println("WARN:", arg.String())
+		}
+		return goja.Undefined()
+	})
+	_ = vm.Set("console", console)
+
+	safeScript := `
+try {
+` + scriptCode + `
+} catch (e) {
+	console.error(e);
+}
+`
+	if _, err := vm.RunString(safeScript); err != nil {
+		var gojaErr *goja.Exception
+		if errors.As(err, &gojaErr) {
+			return nil, fmt.Errorf("JavaScript error: %s", gojaErr.String())
+		}
+		return nil, fmt.Errorf("JavaScript error: %w", err)
+	}
+	return vm, nil
+}
+
 func getXml(path string, scriptCode, gencode string, results chan<- map[string]interface{}, wg *sync.WaitGroup, version string, sem chan struct{}) {
 	defer wg.Done()
 
@@ -163,57 +210,16 @@ func getXml(path string, scriptCode, gencode string, results chan<- map[string]i
 		return
 	}
 
-	vm := goja.New()
-
-	// 包裹 try...catch 语句以捕获 JavaScript 错误
-	safeScript := `
-	try {
-		` + scriptCode + `
-	} catch (e) {
-		//console.error(e);
-	}
-	`
-
-	// 定义 console 对象
-	console := vm.NewObject()
-	_ = console.Set("log", func(call goja.FunctionCall) goja.Value {
-		// 使用 call.Arguments 获取传递给 console.log 的参数
-		args := call.Arguments
-		for _, arg := range args {
-			fmt.Println(arg.String())
-		}
-		return goja.Undefined()
-	})
-	_ = console.Set("error", func(call goja.FunctionCall) goja.Value {
-		args := call.Arguments
-		for _, arg := range args {
-			fmt.Println("ERROR:", arg.String())
-		}
-		return goja.Undefined()
-	})
-	_ = console.Set("warn", func(call goja.FunctionCall) goja.Value {
-		args := call.Arguments
-		for _, arg := range args {
-			fmt.Println("WARN:", arg.String())
-		}
-		return goja.Undefined()
-	})
-	_ = vm.Set("console", console)
-
-	// 运行脚本代码，定义所有函数
-	_, err := vm.RunString(safeScript)
+	vm, err := newXmlRuntime(scriptCode)
 	if err != nil {
-		var gojaErr *goja.Exception
-		if errors.As(err, &gojaErr) {
-			log.Println("JavaScript error:", gojaErr.String())
-		} else {
-			log.Println("Error running script:", err)
-		}
+		log.Printf("Error running script: %v\n", err)
 		return
 	}
 
-	// 获取函数对象
-	fn, ok := goja.AssertFunction(vm.Get(funcName))
+	// 获取函数对象和模板函数源码。
+	functionValue := vm.Get(funcName)
+	funcSource := functionValue.String()
+	fn, ok := goja.AssertFunction(functionValue)
 	if !ok {
 		log.Printf("Error asserting function for %s\n", funcName)
 		return
@@ -232,15 +238,121 @@ func getXml(path string, scriptCode, gencode string, results chan<- map[string]i
 		return
 	}
 
-	// 递归调用函数直到获得非函数结果
-	finalResult, err := getFinalResult(vm, result)
-	if err != nil {
-		log.Printf("Error getting final result: %v\n", err)
+	// 递归调用函数直到获得非函数结果。这个步骤同时会初始化模板的 ops 缓存。
+	finalResult, finalErr := getFinalResult(vm, result, vm.Get("__wxDeepData__"))
+
+	// 优先还原带动态表达式、条件和循环的 WXML。
+	dynamicWxml, dynamicErr := decompileDynamicWxml(path, funcSource, vm)
+	if dynamicErr == nil {
+		results <- map[string]interface{}{path: dynamicWxml}
+		return
+	}
+	log.Printf("Dynamic WXML restore failed for %s: %v\n", path, dynamicErr)
+
+	if finalErr != nil {
+		log.Printf("Error getting final result: %v\n", finalErr)
 		return
 	}
 
-	// 保存结果
-	results <- map[string]interface{}{path: finalResult.Export()}
+	// 静态 DOM 作为兜底。
+	results <- map[string]interface{}{path: "<!-- KillWxapkg: static fallback; dynamic bindings may be incomplete. -->\n" + getDomTree(finalResult.Export())}
+}
+
+func getPluginXml(path, scriptCode string, results chan<- map[string]interface{}, wg *sync.WaitGroup, sem chan struct{}) {
+	defer wg.Done()
+
+	sem <- struct{}{}
+	defer func() { <-sem }()
+
+	vm, err := newXmlRuntime(scriptCode)
+	if err != nil {
+		log.Printf("Error running plugin template script: %v\n", err)
+		return
+	}
+
+	appCode := vm.Get("__wxAppCode__")
+	if appCode == nil || goja.IsUndefined(appCode) || goja.IsNull(appCode) {
+		log.Printf("Plugin template registry is unavailable for %s\n", path)
+		return
+	}
+
+	entry := appCode.ToObject(vm).Get(path)
+	if entry == nil || goja.IsUndefined(entry) || goja.IsNull(entry) {
+		log.Printf("Plugin template not found: %s\n", path)
+		return
+	}
+
+	// Plugin templates registered by batchAddCompiledTemplate are stored as
+	// [function]. The first call returns the actual renderer function; the
+	// normal getFinalResult loop then produces the DOM tree.
+	entryObject := entry.ToObject(vm)
+	entryFunction := entryObject.Get("0")
+	fn, ok := goja.AssertFunction(entryFunction)
+	if !ok {
+		log.Printf("Plugin template entry is not callable: %s\n", path)
+		return
+	}
+
+	result, err := fn(goja.Undefined())
+	if err != nil {
+		log.Printf("Error calling plugin template %s: %v\n", path, err)
+		return
+	}
+
+	finalResult, err := getFinalResult(vm, result, vm.Get("__wxDeepData__"))
+	if err != nil {
+		log.Printf("Error getting plugin template result %s: %v\n", path, err)
+		results <- map[string]interface{}{path: "<!-- KillWxapkg: static fallback; plugin template recovery failed. -->\n" + getDomTree(fallbackWxmlDom())}
+		return
+	}
+
+	results <- map[string]interface{}{path: "<!-- KillWxapkg: static fallback; dynamic bindings may be incomplete. -->\n" + getDomTree(finalResult.Export())}
+}
+
+func fallbackWxmlDom() map[string]interface{} {
+	return map[string]interface{}{
+		"tag": "wx-page",
+		"children": []interface{}{
+			map[string]interface{}{
+				"tag":      "wx-view",
+				"attr":     map[string]interface{}{},
+				"children": []interface{}{},
+			},
+		},
+	}
+}
+
+func pluginWxmlPaths(sourceDir string) []string {
+	var paths []string
+
+	_ = filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() || filepath.Ext(path) != ".html" {
+			return err
+		}
+
+		relPath, err := filepath.Rel(sourceDir, path)
+		if err != nil {
+			return err
+		}
+		relPath = filepath.ToSlash(relPath)
+		if !strings.HasPrefix(relPath, "__plugin__/") {
+			return nil
+		}
+
+		pluginPath := strings.TrimPrefix(relPath, "__plugin__/")
+		pluginPath = strings.TrimSuffix(pluginPath, ".html")
+		paths = append(paths, "plugin-private://"+pluginPath+".wxml")
+		return nil
+	})
+
+	return paths
+}
+
+func outputWxmlPath(path string) string {
+	if strings.HasPrefix(path, "plugin-private://") {
+		return filepath.FromSlash("__plugin__/" + strings.TrimPrefix(path, "plugin-private://"))
+	}
+	return filepath.FromSlash(strings.TrimPrefix(path, "./"))
 }
 
 func (p *XmlParser) Parse(option config.WxapkgInfo) error {
@@ -266,9 +378,10 @@ func (p *XmlParser) Parse(option config.WxapkgInfo) error {
 	scriptCode := codeStr
 
 	// 防止报错
-	patch := `var noCss=true;var window={};var navigator={};navigator.userAgent="iPhone";window.screen={};
+	patch := `var global=globalThis;var window=globalThis;var noCss=true;var navigator={};navigator.userAgent="iPhone";window.screen={width:375,height:667};window.devicePixelRatio=2;
 document={getElementsByTagName:()=>{}};function define(){};function require(){};
-var setCssToHead=function(file,_xcInvalid,info){return ()=>{}};`
+var setCssToHead=function(file,_xcInvalid,info){return ()=>{}};
+var __wxDeepData__=(function(){var deep;var target={};var fallback=function(key){if(key==="length")return 0;if(key==="toString")return function(){return ""};if(key==="valueOf")return function(){return 0};if(typeof Symbol!=="undefined"&&key===Symbol.toPrimitive)return function(){return ""};return deep};deep=new Proxy(target,{get:function(obj,key){return key in obj?obj[key]:fallback(key)},apply:function(){return deep}});return deep})();`
 
 	// 如果是 html 文件，提取 script 代码
 	if strings.HasSuffix(frameFile, ".html") {
@@ -287,10 +400,17 @@ var setCssToHead=function(file,_xcInvalid,info){return ()=>{}};`
 
 	scriptCode = patch + scriptCode
 
-	// 运行生成函数
+	// 运行主包和普通组件的生成函数
 	for path, gencode := range gwx {
 		wg.Add(1)
 		go getXml(path, scriptCode, gencode.(string), results, &wg, p.Version, sem)
+	}
+
+	// 新版插件模板通过 batchAddCompiledTemplate 注册在 __wxAppCode__ 中，
+	// 原始包里对应的 html 文件可以用来枚举所有插件 WXML 路径。
+	for _, path := range pluginWxmlPaths(option.SourcePath) {
+		wg.Add(1)
+		go getPluginXml(path, scriptCode, results, &wg, sem)
 	}
 
 	go func() {
@@ -301,12 +421,16 @@ var setCssToHead=function(file,_xcInvalid,info){return ()=>{}};`
 	finalResults := make(map[string]string)
 	for result := range results {
 		for k, v := range result {
-			finalResults[k] = getDomTree(v)
+			if content, ok := v.(string); ok {
+				finalResults[k] = content
+			} else {
+				finalResults[k] = getDomTree(v)
+			}
 		}
 	}
 
 	for name, content := range finalResults {
-		name = filepath.Join(saveDir, name)
+		name = filepath.Join(saveDir, outputWxmlPath(name))
 		err = save(name, []byte(content))
 		if err != nil {
 			log.Printf("Error saving file: %v\n", err)

@@ -18,20 +18,29 @@ type Rules struct {
 	Rules []Rule `yaml:"rules"`
 }
 
-func init() {
+// Rule files are created only when sensitive scanning is explicitly requested.
+func ensureRuleFile() error {
 	configDir := "config"
 	configFile := filepath.Join(configDir, "rule.yaml")
 
 	if _, err := os.Stat(configFile); os.IsNotExist(err) {
 		if err := os.MkdirAll(configDir, 0755); err != nil {
-			fmt.Printf("Error creating config directory: %v\n", err)
-			return
+			return fmt.Errorf("creating rule directory: %w", err)
 		}
 		CreateConfigFile()
+		if _, err := os.Stat(configFile); err != nil {
+			return fmt.Errorf("creating rule file: %w", err)
+		}
+	} else if err != nil {
+		return err
 	}
+	return nil
 }
 
 func ReadRuleFile() (*Rules, error) {
+	if err := ensureRuleFile(); err != nil {
+		return nil, err
+	}
 	configFile := filepath.Join("config", "rule.yaml")
 	file, err := os.ReadFile(configFile)
 	if err != nil {

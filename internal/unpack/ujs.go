@@ -52,29 +52,101 @@ func cleanDefineFunc(jsCode string) string {
 }
 
 // extractDefineParams 提取所有 define 函数的第一个和第二个参数
-func extractDefineParams(jsCode string) ([]DefineParams, error) {
-	// 正则表达式提取 define 函数的第一个和第二个参数
-	re := regexp.MustCompile(`define\s*\(\s*["']([^"']+)["']\s*,\s*function\s*\(([^)]*)\)\s*\{([\s\S]*?)\}\s*,\s*\{[^}]*isPage\s*:\s*[^}]*\}\s*\)\s*;`)
-	matches := re.FindAllStringSubmatch(jsCode, -1)
+func findMatchingBrace(code string, open int) (int, error) {
+	depth := 0
+	var quote byte
+	inLineComment := false
+	inBlockComment := false
+	escaped := false
 
-	if len(matches) == 0 {
-		results, err := run(jsCode)
-		if err != nil {
-			return nil, err
-		}
-		return results, nil
-	}
-
-	var results = make([]DefineParams, 0)
-	for _, match := range matches {
-		if len(match) >= 3 {
-			params := DefineParams{
-				ModuleName: match[1],
-				FuncBody:   cleanDefineFunc(match[0]),
+	for i := open; i < len(code); i++ {
+		ch := code[i]
+		if inLineComment {
+			if ch == '\n' {
+				inLineComment = false
 			}
-			results = append(results, params)
+			continue
+		}
+		if inBlockComment {
+			if ch == '*' && i+1 < len(code) && code[i+1] == '/' {
+				inBlockComment = false
+				i++
+			}
+			continue
+		}
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+
+		switch ch {
+		case '\'', '"', '`':
+			quote = ch
+		case '/':
+			if i+1 < len(code) && code[i+1] == '/' {
+				inLineComment = true
+				i++
+			} else if i+1 < len(code) && code[i+1] == '*' {
+				inBlockComment = true
+				i++
+			}
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i, nil
+			}
 		}
 	}
+
+	return -1, fmt.Errorf("unmatched function brace at offset %d", open)
+}
+
+func cleanFunctionBody(body string) string {
+	body = strings.TrimSpace(body)
+	for strings.HasPrefix(body, `"use strict";`) || strings.HasPrefix(body, `'use strict';`) {
+		body = strings.TrimSpace(body[13:])
+	}
+	return body
+}
+
+func extractDefineParams(jsCode string) ([]DefineParams, error) {
+	headerRe := regexp.MustCompile(`define\s*\(\s*["']([^"']+\.js)["']\s*,\s*function\s*\([^)]*\)\s*\{`)
+	matches := headerRe.FindAllStringSubmatchIndex(jsCode, -1)
+	if len(matches) == 0 {
+		return run(jsCode)
+	}
+
+	results := make([]DefineParams, 0, len(matches))
+	for _, match := range matches {
+		if len(match) < 4 {
+			continue
+		}
+		moduleName := jsCode[match[2]:match[3]]
+		headerEnd := match[1]
+		openBrace := headerEnd - 1
+		closeBrace, err := findMatchingBrace(jsCode, openBrace)
+		if err != nil {
+			continue
+		}
+
+		results = append(results, DefineParams{
+			ModuleName: moduleName,
+			FuncBody:   cleanFunctionBody(jsCode[openBrace+1 : closeBrace]),
+		})
+	}
+
 	return results, nil
 }
 
@@ -199,6 +271,32 @@ func isSubpackage(wxapkg *config.WxapkgInfo) bool {
 	}
 }
 
+func extractPluginModulePaths(jsCode string) map[string]string {
+	paths := make(map[string]string)
+	defineRe := regexp.MustCompile(`define\s*\(\s*["']([^"']+\.js)["']`)
+	currentFileRe := regexp.MustCompile(`global\.__wxAppCurrentFile__\s*=\s*["']plugin-private://([^"']+\.js)["']`)
+
+	for _, match := range defineRe.FindAllStringSubmatchIndex(jsCode, -1) {
+		if len(match) < 4 {
+			continue
+		}
+		moduleName := jsCode[match[2]:match[3]]
+		prefix := jsCode[:match[0]]
+		currentFiles := currentFileRe.FindAllStringSubmatch(prefix, -1)
+		if len(currentFiles) == 0 {
+			continue
+		}
+
+		pluginFile := currentFiles[len(currentFiles)-1][1]
+		if !strings.HasSuffix(pluginFile, moduleName) {
+			continue
+		}
+		paths[moduleName] = filepath.ToSlash(filepath.Join("__plugin__", pluginFile))
+	}
+
+	return paths
+}
+
 // Parse 解析和分割 JavaScript 文件
 func (p *JavaScriptParser) Parse(option config.WxapkgInfo) error {
 
@@ -212,13 +310,19 @@ func (p *JavaScriptParser) Parse(option config.WxapkgInfo) error {
 		return fmt.Errorf("failed to read file: %w", err)
 	}
 
-	params, err := extractDefineParams(string(code))
+	codeString := string(code)
+	params, err := extractDefineParams(codeString)
 	if err != nil {
 		return err
 	}
 
+	pluginModulePaths := extractPluginModulePaths(codeString)
 	for _, param := range params {
-		err = save(filepath.Join(dir, param.ModuleName), []byte(param.FuncBody))
+		modulePath := param.ModuleName
+		if pluginPath, ok := pluginModulePaths[param.ModuleName]; ok {
+			modulePath = pluginPath
+		}
+		err = save(filepath.Join(dir, modulePath), []byte(param.FuncBody))
 		if err != nil {
 			log.Printf("Error saving file: %v\n", err)
 		}
